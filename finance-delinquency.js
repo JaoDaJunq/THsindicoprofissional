@@ -172,7 +172,7 @@
     if (!manage || t.status === 'cancelled') return details;
     const edit = `<button class="btn btn-soft" onclick="openFinanceEditModal('${t.id}','${cid}','${month}')">Editar</button>`;
     const pay = t.status !== 'paid'
-      ? `<button class="btn" onclick="openFinancePaymentModal('${t.id}','${cid}','${month}')">Baixar</button>`
+      ? `<button class="btn" onclick="${t.is_delinquency ? 'openDelinquencyPaymentModal' : 'openFinancePaymentModal'}('${t.id}','${cid}','${month}')">Baixar</button>`
       : '';
     return details + edit + pay;
   }
@@ -203,20 +203,66 @@
 
   function delinquencyRows(items, cid, month, unitMap, manage) {
     if (!items.length) return '<tr><td colspan="7"><div class="empty">Nenhuma inadimplência em aberto.</div></td></tr>';
-    return items.map(t => {
-      const unitText = t.reference_number || unitLabel(unitMap.get(t.unit_id)) || 'Sem unidade';
-      const remaining = Math.max(0, Number(t.expected_amount_cents || 0) - Number(t.paid_amount_cents || 0));
-      return `<tr>
-        <td><strong>${safe(unitText)}</strong><div class="list-sub">${safe(t.counterparty || 'Morador não informado')}</div></td>
-        <td>${date(t.competence_month)}</td>
-        <td>${date(t.due_date)}</td>
-        <td><strong class="finance-delinquency-total">${brl(remaining)}</strong></td>
-        <td>${statusBadge(t)}</td>
-        <td>${safe(t.notes ? (window.GCRichText?.plainText(t.notes) || '').slice(0,80) : '—')}</td>
-        <td><div class="row-actions">${transactionActions(t,cid,month,manage)}</div></td>
-      </tr>`;
+    const groups = new Map();
+    items.forEach(t => {
+      // A manual reference alone does not identify a person reliably.
+      const key = t.unit_id ? `unit:${t.unit_id}` : t.reference_number && t.counterparty ? `manual:${JSON.stringify([t.reference_number, t.counterparty])}` : `record:${t.id}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(t);
+    });
+    return [...groups.values()].map(group => {
+      const first = group[0];
+      const unitText = first.reference_number || unitLabel(unitMap.get(first.unit_id)) || 'Sem unidade';
+      const total = group.reduce((sum,t) => sum + Math.max(0, Number(t.expected_amount_cents || 0) - Number(t.paid_amount_cents || 0)), 0);
+      const header = `<tr><td colspan="7"><strong>${safe(unitText)}</strong> · ${safe(first.counterparty || 'Morador não informado')} · Saldo: ${brl(total)} <button class="btn btn-soft" onclick="openDelinquencyUnit('${first.id}','${cid}','${month}')">Ver débitos da unidade</button> ${manage ? `<button class="btn btn-soft" onclick="openFinanceDelinquencyModal('${cid}','${month}','${first.id}')">+ Débito</button>` : ''}</td></tr>`;
+      return header + group.map(t => {
+        const remaining = Math.max(0, Number(t.expected_amount_cents || 0) - Number(t.paid_amount_cents || 0));
+        const remove = manage && Number(t.paid_amount_cents || 0) === 0 ? `<button class="btn btn-soft" onclick="cancelDelinquencyDebt('${t.id}','${cid}','${month}')">Excluir</button>` : '';
+        return `<tr><td>${safe(t.reference_number || unitText)}<div class="list-sub">${safe(t.counterparty || '')}</div></td><td>${date(t.competence_month)}</td><td>${date(t.due_date)}</td><td><strong class="finance-delinquency-total">${brl(remaining)}</strong></td><td>${statusBadge(t)}</td><td>${safe(t.notes ? (window.GCRichText?.plainText(t.notes) || '').slice(0,80) : '—')}</td><td><div class="row-actions">${transactionActions(t,cid,month,manage)}${remove}</div></td></tr>`;
+      }).join('');
     }).join('');
   }
+
+  window.openDelinquencyUnit = async function(id,cid,month) {
+    if (!canReview(cid)) return;
+    const {data:anchor,error} = await client.from('finance_transactions').select('*').eq('id',id).eq('condominium_id',cid).eq('is_delinquency',true).single();
+    if (error || !anchor) return flash(error?.message || 'Inadimplência não encontrada.');
+    let query = client.from('finance_transactions').select('*').eq('condominium_id',cid).eq('is_delinquency',true).in('status',['pending','partial','paid']);
+    query = anchor.unit_id ? query.eq('unit_id',anchor.unit_id) : anchor.reference_number && anchor.counterparty ? query.is('unit_id',null).eq('reference_number',anchor.reference_number).eq('counterparty',anchor.counterparty) : query.eq('id',anchor.id);
+    const result = await query.order('competence_month',{ascending:true});
+    if (result.error) return flash(result.error.message || 'Não foi possível carregar os débitos.');
+    const rows = (result.data || []).map(t => `<tr><td>${date(t.competence_month)}</td><td>${brl(t.expected_amount_cents)}</td><td>${brl(Math.max(0, Number(t.expected_amount_cents || 0)-Number(t.paid_amount_cents || 0)))}</td><td>${statusBadge(t)}</td><td><div class="row-actions">${transactionActions(t,cid,month,canManage(cid))}${canManage(cid) && t.status === 'pending' && Number(t.paid_amount_cents || 0) === 0 ? `<button class="btn btn-soft" onclick="cancelDelinquencyDebt('${t.id}','${cid}','${month}')">Excluir</button>` : ''}</div></td></tr>`).join('');
+    modal(`<div class="eyebrow">Financeiro</div><h2>Débitos da unidade</h2><p class="muted">${safe(anchor.reference_number || 'Unidade')} · ${safe(anchor.counterparty || '')}</p><div class="table-wrap"><table class="table"><thead><tr><th>Competência</th><th>Valor devido</th><th>Saldo</th><th>Status</th><th>Ações</th></tr></thead><tbody>${rows}</tbody></table></div>${canManage(cid) ? `<button class="btn btn-primary" onclick="openFinanceDelinquencyModal('${cid}','${month}','${id}')">+ Adicionar débito</button>` : ''}`);
+  };
+
+  window.cancelDelinquencyDebt = async function(id,cid,month) {
+    if (!canManage(cid) || !confirm('Excluir este débito da lista? Ele será cancelado e ficará preservado no histórico. Débitos com pagamento não podem ser excluídos.')) return;
+    const user = await currentUser();
+    if (!user) return flash('Sessão expirada.');
+    const {data,error} = await client.from('finance_transactions').update({status:'cancelled',updated_by:user.id}).eq('id',id).eq('condominium_id',cid).eq('is_delinquency',true).eq('status','pending').eq('paid_amount_cents',0).select('id');
+    if (error || !data?.length) return flash(error?.message || 'O débito mudou ou tem pagamento. Atualize a página e confira.');
+    closeModal(); flash('Débito cancelado e preservado no histórico.'); page(cid,month);
+  };
+
+  window.openDelinquencyPaymentModal = async function(id,cid,month) {
+    if (!canManage(cid)) return;
+    const {data:t,error} = await client.from('finance_transactions').select('*').eq('id',id).eq('condominium_id',cid).eq('is_delinquency',true).single();
+    if (error || !t || !['pending','partial'].includes(t.status)) return flash(error?.message || 'Débito indisponível para baixa.');
+    const paid = Number(t.paid_amount_cents || 0), expected = Number(t.expected_amount_cents || 0), remaining = expected-paid;
+    if (remaining <= 0) return flash('Este débito já está quitado.');
+    modal(`<div class="eyebrow">Baixa financeira</div><h2>${safe(t.description)}</h2><p class="muted small">Competência: ${date(t.competence_month)} · Saldo: ${brl(remaining)}</p><form id="delinquency-payment-form" class="form-grid"><div class="field"><label>Valor baixado</label><input name="amount" inputmode="decimal" value="${String((remaining/100).toFixed(2)).replace('.',',')}" required></div><div class="field"><label>Data</label><input type="date" name="date" value="${todayValue()}" required></div><div class="field full"><button class="btn btn-primary" type="submit">Confirmar baixa</button></div></form>`);
+    const form = $('#delinquency-payment-form');
+    form.onsubmit = async event => {
+      event.preventDefault(); const values = new FormData(form), user = await currentUser(), add = cents(values.get('amount'));
+      if (!user) return flash('Sessão expirada.');
+      if (!Number.isFinite(add) || add <= 0 || add > remaining) return flash('Informe um valor maior que zero e que não ultrapasse o saldo.');
+      const button = form.querySelector('button[type="submit"]'); button.disabled = true;
+      const total = paid + add;
+      const {data,error:up} = await client.from('finance_transactions').update({paid_amount_cents:total,status:total === expected ? 'paid' : 'partial',paid_date:values.get('date'),updated_by:user.id}).eq('id',id).eq('condominium_id',cid).eq('is_delinquency',true).eq('status',t.status).eq('paid_amount_cents',paid).eq('expected_amount_cents',expected).select('id');
+      if (up || !data?.length) {button.disabled = false; return flash(up?.message || 'O débito foi alterado. Reabra para conferir o saldo.');}
+      closeModal(); flash('Baixa registrada.'); page(cid,month);
+    };
+  };
 
   function completedDelinquencyRows(items, cid, month, unitMap, manage) {
     return items.map(t => {
@@ -228,7 +274,7 @@
         <td><strong>${brl(t.paid_amount_cents)}</strong></td>
         <td>${statusBadge(t)}</td>
         <td>${safe(t.notes ? (window.GCRichText?.plainText(t.notes) || '').slice(0,80) : '—')}</td>
-        <td><div class="row-actions">${transactionActions(t,cid,month,manage)}</div></td>
+        <td><div class="row-actions">${transactionActions(t,cid,month,manage)}<button class="btn btn-soft" onclick="openDelinquencyUnit('${t.id}','${cid}','${month}')">Ver débitos da unidade</button></div></td>
       </tr>`;
     }).join('');
   }
@@ -314,36 +360,50 @@
     }
   }
 
-  window.openFinanceDelinquencyModal = async function(cid, month=monthValue()) {
+  window.openFinanceDelinquencyModal = async function(cid, month=monthValue(), sourceId=null) {
     if (!canManage(cid)) return flash('Somente o síndico pode registrar inadimplência.');
     const user = await currentUser();
     if (!user) return flash('Sessão expirada.');
 
-    let units, category;
+    let units, category, source = null;
     try {
       [units, category] = await Promise.all([loadUnits(cid), ensureDelinquencyCategory(cid,user)]);
+      if (sourceId) {
+        const result = await client.from('finance_transactions').select('*').eq('id',sourceId).eq('condominium_id',cid).eq('is_delinquency',true).single();
+        if (result.error || !result.data) throw result.error || new Error('Unidade não encontrada.');
+        source = result.data;
+      }
     } catch (err) {
       return flash(err.message || 'Não foi possível preparar a inadimplência.');
     }
 
-    const options = units.map(unit => `<option value="${unit.id}" data-label="${safe(unitLabel(unit))}">${safe(unitLabel(unit))}</option>`).join('');
+    const options = units.map(unit => `<option value="${unit.id}" data-label="${safe(unitLabel(unit))}" ${String(unit.id) === String(source?.unit_id || '') ? 'selected' : ''}>${safe(unitLabel(unit))}</option>`).join('');
     modal(`
       <div class="eyebrow">Financeiro</div>
       <h2 style="margin-bottom:6px">Nova inadimplência</h2>
       <p class="muted small" style="margin-bottom:16px">Registrada como receita a receber, sem inflar as despesas do condomínio.</p>
       <form id="finance-delinquency-form" class="form-grid">
         <div class="field"><label>Unidade cadastrada</label><select name="unitId"><option value="">Sem vínculo / informar manualmente</option>${options}</select></div>
-        <div class="field"><label>Apartamento / unidade</label><input name="unitRef" maxlength="120" required placeholder="Ex.: Apto 302"></div>
-        <div class="field full"><label>Morador / responsável</label><input name="resident" maxlength="160" required placeholder="Nome da pessoa responsável"></div>
-        <div class="field"><label>Competência</label><input type="month" name="competence" value="${safe(month)}" required></div>
-        <div class="field"><label>Vencimento</label><input type="date" name="due" value="${todayValue()}" required></div>
-        <div class="field full"><label>Valor devido</label><input name="amount" inputmode="decimal" required placeholder="0,00"></div>
+        <div class="field"><label>Apartamento / unidade</label><input name="unitRef" maxlength="120" required value="${safe(source?.reference_number || '')}" placeholder="Ex.: Apto 302"></div>
+        <div class="field full"><label>Morador / responsável</label><input name="resident" maxlength="160" required value="${safe(source?.counterparty || '')}" placeholder="Nome da pessoa responsável"></div>
+        <div class="field full"><strong>Débitos</strong><p class="muted small">Cadastre uma competência e um valor para cada débito.</p><div id="delinquency-debts"></div><button type="button" class="btn btn-soft" id="add-delinquency-debt">+ Adicionar débito</button></div>
         <div class="field full"><label>Observações iniciais</label><textarea name="notes" data-rich-text placeholder="Contexto da dívida, acordo anterior ou informação relevante"></textarea></div>
         <div class="field full"><button class="btn btn-primary" type="submit">Registrar inadimplência</button></div>
       </form>
     `);
 
     const form = $('#finance-delinquency-form');
+    const debtList = form.querySelector('#delinquency-debts');
+    const addDebt = () => {
+      const row = document.createElement('div');
+      row.className = 'form-grid';
+      row.style.cssText = 'padding:10px 0;border-bottom:1px solid #e4e8ef';
+      row.innerHTML = `<div class="field"><label>Competência</label><input type="month" name="competence" value="${safe(month)}" required></div><div class="field"><label>Valor devido</label><input name="amount" inputmode="decimal" required placeholder="0,00"></div><div class="field"><label>Vencimento</label><input type="date" name="due" value="${todayValue()}" required></div><div class="field"><label>&nbsp;</label><button type="button" class="btn btn-soft" data-remove>Remover linha</button></div>`;
+      row.querySelector('[data-remove]').onclick = () => { if (debtList.children.length > 1) row.remove(); else flash('Mantenha pelo menos um débito.'); };
+      debtList.appendChild(row);
+    };
+    form.querySelector('#add-delinquency-debt').onclick = addDebt;
+    addDebt();
     const unitSelect = form.querySelector('[name="unitId"]');
     const unitRef = form.querySelector('[name="unitRef"]');
     unitSelect.onchange = () => {
@@ -354,8 +414,8 @@
     form.onsubmit = async event => {
       event.preventDefault();
       const values = new FormData(form);
-      const amount = cents(values.get('amount'));
-      if (!Number.isFinite(amount) || amount <= 0) return flash('Informe um valor válido.');
+      const debts = [...debtList.children].map(row => ({competence:row.querySelector('[name="competence"]').value, due:row.querySelector('[name="due"]').value, amount:cents(row.querySelector('[name="amount"]').value)}));
+      if (debts.some(debt => !debt.competence || !debt.due || !Number.isFinite(debt.amount) || debt.amount <= 0)) return flash('Informe competência, vencimento e valor válido para cada débito.');
       const ref = String(values.get('unitRef') || '').trim();
       const resident = String(values.get('resident') || '').trim();
       if (!ref || !resident) return flash('Informe a unidade e o morador.');
@@ -364,17 +424,17 @@
       button.disabled = true;
       button.textContent = 'Salvando...';
 
-      const payload = {
+      const payload = debts.map(debt => ({
         condominium_id: cid,
         kind: 'income',
         category_id: category.id,
         description: `Inadimplência - ${ref}`,
         counterparty: resident,
         reference_number: ref,
-        competence_month: `${values.get('competence')}-01`,
+        competence_month: `${debt.competence}-01`,
         issue_date: todayValue(),
-        due_date: values.get('due'),
-        expected_amount_cents: amount,
+        due_date: debt.due,
+        expected_amount_cents: debt.amount,
         paid_amount_cents: 0,
         status: 'pending',
         paid_date: null,
@@ -383,7 +443,7 @@
         is_delinquency: true,
         created_by: user.id,
         updated_by: user.id
-      };
+      }));
 
       const { error } = await client.from('finance_transactions').insert(payload);
       if (error) {
@@ -394,7 +454,7 @@
 
       closeModal();
       flash('Inadimplência registrada.');
-      page(cid,String(values.get('competence')));
+      page(cid,month);
     };
   };
 
@@ -497,16 +557,14 @@
       button.disabled = true;
       button.textContent = 'Salvando...';
 
-      const { error:updateError } = await client
-        .from('finance_transactions')
-        .update(payload)
-        .eq('id',id)
-        .eq('condominium_id',cid);
+      let updateQuery = client.from('finance_transactions').update(payload).eq('id',id).eq('condominium_id',cid);
+      if (t.is_delinquency) updateQuery = updateQuery.eq('is_delinquency',true).eq('status',t.status).eq('paid_amount_cents',paid).eq('expected_amount_cents',t.expected_amount_cents).select('id');
+      const { data:updated, error:updateError } = await updateQuery;
 
-      if (updateError) {
+      if (updateError || (t.is_delinquency && !updated?.length)) {
         button.disabled = false;
         button.textContent = 'Salvar alterações';
-        return flash(updateError.message || 'Não foi possível editar o lançamento.');
+        return flash(updateError?.message || 'O lançamento mudou. Reabra para conferir antes de editar.');
       }
 
       closeModal();
@@ -640,7 +698,7 @@
       ${delinquencyDetails}
       ${t.notes ? `<div style="margin-top:16px"><strong>Observações</strong><div class="gc-rich-output" style="margin-top:7px">${rich(t.notes)}</div></div>` : ''}
       <div style="margin-top:16px"><strong>Arquivos</strong><div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${fileHtml}</div></div>
-      ${canManage(cid) && t.status !== 'cancelled' ? `<div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-soft" onclick="openFinanceEditModal('${id}','${cid}','${month}')">Editar</button>${t.status !== 'paid' ? `<button class="btn" onclick="openFinancePaymentModal('${id}','${cid}','${month}')">Baixar</button>` : ''}<button class="btn" onclick="addFinanceAttachment('${id}','${cid}','${month}')">+ Anexar arquivo</button><button class="btn btn-soft" onclick="cancelFinanceTransaction('${id}','${cid}','${month}')">Cancelar lançamento</button></div>` : ''}
+      ${canManage(cid) && t.status !== 'cancelled' ? `<div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-soft" onclick="openFinanceEditModal('${id}','${cid}','${month}')">Editar</button>${t.status !== 'paid' ? `<button class="btn" onclick="${t.is_delinquency ? 'openDelinquencyPaymentModal' : 'openFinancePaymentModal'}('${id}','${cid}','${month}')">Baixar</button>` : ''}<button class="btn" onclick="addFinanceAttachment('${id}','${cid}','${month}')">+ Anexar arquivo</button>${t.is_delinquency ? (t.status === 'pending' && Number(t.paid_amount_cents || 0) === 0 ? `<button class="btn btn-soft" onclick="cancelDelinquencyDebt('${id}','${cid}','${month}')">Excluir débito</button>` : '') : `<button class="btn btn-soft" onclick="cancelFinanceTransaction('${id}','${cid}','${month}')">Cancelar lançamento</button>`}</div>` : ''}
     `);
   };
 
